@@ -153,7 +153,15 @@ async def run_server(server_settings: AuthServerSettings, auth_settings: SimpleA
 
 @click.command()
 @click.option("--port", default=9000, help="Port to listen on")
-def main(port: int) -> int:
+@click.option(
+    "--public-url",
+    default=None,
+    help=(
+        "Issuer URL as seen by clients (HTTPS tunnel base, no trailing slash). "
+        "Example: https://abc.ngrok-free.app — used in OAuth metadata and redirects."
+    ),
+)
+def main(port: int, public_url: str | None) -> int:
     """Run the MCP Authorization Server.
 
     This server handles OAuth flows and can be used by multiple Resource Servers.
@@ -167,12 +175,12 @@ def main(port: int) -> int:
 
     # Create server settings
     host = "localhost"
-    server_url = f"http://{host}:{port}"
+    issuer_base = (public_url or f"http://{host}:{port}").rstrip("/")
     server_settings = AuthServerSettings(
         host=host,
         port=port,
-        server_url=AnyHttpUrl(server_url),
-        auth_callback_path=f"{server_url}/login",
+        server_url=AnyHttpUrl(issuer_base),
+        auth_callback_path=f"{issuer_base}/login",
     )
 
     asyncio.run(run_server(server_settings, auth_settings))

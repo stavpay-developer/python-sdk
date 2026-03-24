@@ -110,7 +110,21 @@ def create_resource_server(settings: ResourceServerSettings) -> MCPServer:
     is_flag=True,
     help="Enable RFC 8707 resource validation",
 )
-def main(port: int, auth_server: str, transport: Literal["sse", "streamable-http"], oauth_strict: bool) -> int:
+@click.option(
+    "--server-url",
+    default=None,
+    help=(
+        "Public MCP URL for OAuth metadata (HTTPS tunnel). "
+        "Example: https://xyz.ngrok-free.app/mcp — must match what clients use to reach this RS."
+    ),
+)
+def main(
+    port: int,
+    auth_server: str,
+    transport: Literal["sse", "streamable-http"],
+    oauth_strict: bool,
+    server_url: str | None,
+) -> int:
     """Run the MCP Resource Server.
 
     This server:
@@ -128,13 +142,13 @@ def main(port: int, auth_server: str, transport: Literal["sse", "streamable-http
 
         # Create settings
         host = "localhost"
-        server_url = f"http://{host}:{port}/mcp"
+        public_mcp_url = server_url or f"http://{host}:{port}/mcp"
         settings = ResourceServerSettings(
             host=host,
             port=port,
-            server_url=AnyHttpUrl(server_url),
+            server_url=AnyHttpUrl(public_mcp_url),
             auth_server_url=auth_server_url,
-            auth_server_introspection_endpoint=f"{auth_server}/introspect",
+            auth_server_introspection_endpoint=f"{str(auth_server_url).rstrip('/')}/introspect",
             oauth_strict=oauth_strict,
         )
     except ValueError as e:

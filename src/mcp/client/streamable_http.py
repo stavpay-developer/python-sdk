@@ -7,6 +7,7 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import anyio
 import httpx
@@ -48,6 +49,43 @@ LAST_EVENT_ID = "last-event-id"
 # Reconnection defaults
 DEFAULT_RECONNECTION_DELAY_MS = 1000  # 1 second fallback when server doesn't provide retry
 MAX_RECONNECTION_ATTEMPTS = 2  # Max retry attempts before giving up
+
+# Cap stored error body so huge HTML/error pages do not blow JSON-RPC payloads.
+_HTTP_ERROR_BODY_MAX_CHARS = 8192
+
+
+def _decode_truncated_error_body(raw: bytes) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > _HTTP_ERROR_BODY_MAX_CHARS:
+        return f"{text[:_HTTP_ERROR_BODY_MAX_CHARS]}…(truncated)"
+    return text
+
+
+async def _error_data_for_failed_mcp_http_response(response: httpx.Response) -> ErrorData:
+    """Build a JSON-RPC error when the MCP endpoint returns HTTP 4xx/5xx (non-streaming path)."""
+    try:
+        raw = await response.aread()
+    except Exception:
+        logger.exception("Failed to read HTTP error response body from MCP endpoint")
+        raw = b""
+
+    detail: dict[str, Any] = {
+        "status": response.status_code,
+    }
+    if response.reason_phrase:
+        detail["reason"] = response.reason_phrase
+    body_text = _decode_truncated_error_body(raw).strip()
+    if body_text:
+        detail["body"] = body_text
+    www = response.headers.get("www-authenticate")
+    if www:
+        detail["www_authenticate"] = www
+
+    return ErrorData(
+        code=INTERNAL_ERROR,
+        message=f"HTTP {response.status_code} from MCP endpoint",
+        data=detail,
+    )
 
 
 class StreamableHTTPError(Exception):
@@ -276,7 +314,7 @@ class StreamableHTTPTransport:
 
             if response.status_code >= 400:
                 if isinstance(message, JSONRPCRequest):
-                    error_data = ErrorData(code=INTERNAL_ERROR, message="Server returned an error response")
+                    error_data = await _error_data_for_failed_mcp_http_response(response)
                     session_message = SessionMessage(JSONRPCError(jsonrpc="2.0", id=message.id, error=error_data))
                     await ctx.read_stream_writer.send(session_message)
                 return

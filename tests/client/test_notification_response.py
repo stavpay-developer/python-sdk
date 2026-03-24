@@ -16,7 +16,7 @@ from starlette.routing import Route
 from mcp import ClientSession, MCPError, types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.session import RequestResponder
-from mcp.types import RootsListChangedNotification
+from mcp.types import INTERNAL_ERROR, RootsListChangedNotification
 
 pytestmark = pytest.mark.anyio
 
@@ -131,7 +131,7 @@ def _create_http_error_app(error_status: int, *, error_on_notifications: bool = 
                 return Response(status_code=error_status)
             return Response(status_code=202)
 
-        return Response(status_code=error_status)
+        return Response(content="internal failure", media_type="text/plain", status_code=error_status)
 
     return Starlette(debug=True, routes=[Route("/mcp", handle_mcp_request, methods=["POST"])])
 
@@ -148,8 +148,14 @@ async def test_http_error_status_sends_jsonrpc_error() -> None:
             async with ClientSession(read_stream, write_stream) as session:  # pragma: no branch
                 await session.initialize()
 
-                with pytest.raises(MCPError, match="Server returned an error response"):  # pragma: no branch
+                with pytest.raises(MCPError) as exc_info:  # pragma: no branch
                     await session.list_tools()
+                err = exc_info.value
+                assert err.code == INTERNAL_ERROR
+                assert "HTTP 500" in err.message
+                assert err.error.data is not None
+                assert err.error.data["status"] == 500
+                assert err.error.data["body"] == "internal failure"
 
 
 async def test_http_error_on_notification_does_not_hang() -> None:

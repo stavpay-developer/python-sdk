@@ -413,7 +413,8 @@ def install(
     """Install an MCP server in the Claude desktop app.
 
     Environment variables are preserved once added and only updated if new values
-    are explicitly provided.
+    are explicitly provided. Values from ``--env-file`` override ``--env-var`` / ``-v``
+    when both are set (local .env wins over CLI defaults).
     """
     file, server_object = _parse_file_path(file_spec)
 
@@ -456,7 +457,11 @@ def install(
     env_dict: dict[str, str] | None = None
     if env_file or env_vars:
         env_dict = {}
-        # Load from .env file if specified
+        # CLI vars first; .env loaded after so file overrides -v (local dev pattern).
+        for env_var in env_vars:
+            key, value = _parse_env_var(env_var)
+            env_dict[key] = value
+
         if env_file:
             if dotenv:
                 try:
@@ -467,11 +472,6 @@ def install(
             else:
                 logger.error("python-dotenv is not installed. Cannot load .env file.")
                 sys.exit(1)
-
-        # Add command line environment variables
-        for env_var in env_vars:
-            key, value = _parse_env_var(env_var)
-            env_dict[key] = value
 
     if claude.update_claude_config(
         file_spec,

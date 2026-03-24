@@ -14,7 +14,9 @@ A demonstration of how to use the MCP Python SDK with OAuth authentication over 
 cd examples/clients/simple-auth-client
 uv sync --reinstall
 ```
-
+cd examples\clients\simple-auth-client
+uv sync --reinstall #if any code change is made
+uv run python -m mcp_simple_auth_client.main
 ## Usage
 
 ### 1. Start an MCP server with OAuth support
@@ -93,6 +95,10 @@ mcp> quit
 
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
-| `MCP_SERVER_PORT` | Port number of the MCP server | `8000` |
+| `MCP_SERVER_URL` | Full MCP URL (use for HTTPS tunnels, e.g. `https://x.ngrok-free.app/mcp`) | *(unset — uses host + port below)* $env:MCP_SERVER_URL="https://worcester-generation-poison-infant.trycloudflare.com"
+| `MCP_SERVER_PORT` | Port number when `MCP_SERVER_URL` is unset | `8000` |
 | `MCP_TRANSPORT_TYPE` | Transport type: `streamable-http` or `sse` | `streamable-http` |
 | `MCP_CLIENT_METADATA_URL` | Optional URL for client metadata (CIMD) | None |
+| `MCP_INSECURE_TLS` | Set to `1` / `true` to skip TLS verification (e.g. self-signed `https://localhost:8443`). **Dev only.** | off |
+
+**OAuth / RFC 9728:** Use a full MCP URL like `https://mcp-dev.example.com/mcp`. Do **not** use `.replace("mcp", "")` on that string to derive the OAuth base URL—it removes `mcp` from hostnames such as `mcp-dev.example.com` and breaks protected-resource matching. This example uses path parsing to drop only a final `/mcp` segment.

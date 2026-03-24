@@ -10,12 +10,13 @@ from __future__ import annotations as _annotations
 import asyncio
 import os
 import socketserver
+import traceback
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlunparse, urlparse
 
 import httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -24,7 +25,112 @@ from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
+from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
+
+
+def oauth_server_base_url(mcp_url: str) -> str:
+    """Strip final /mcp path segment only; never use .replace('mcp','') on the full URL.
+
+    Removing the substring \"mcp\" everywhere turns mcp-dev.host into /-dev.host and breaks
+    RFC 9728 resource matching (OAuthFlowError: Protected resource does not match expected).
+    """
+    parsed = urlparse(mcp_url.strip())
+    segments = [s for s in (parsed.path or "").split("/") if s]
+    if segments and segments[-1] == "mcp":
+        segments.pop()
+    new_path = "/" + "/".join(segments) if segments else ""
+    return urlunparse((parsed.scheme, parsed.netloc, new_path, "", "", ""))
+
+
+def _env_truthy(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _tls_verify_enabled() -> bool:
+    """When MCP_INSECURE_TLS is set, disable TLS verification (local dev / self-signed only)."""
+    return not _env_truthy("MCP_INSECURE_TLS")
+
+
+def _sse_httpx_client_factory(verify_tls: bool):
+    """Match sse_client timeouts; add optional verify=False for self-signed HTTPS."""
+
+    def factory(
+        headers: dict[str, Any] | None = None,
+        timeout: httpx.Timeout | None = None,
+        auth: httpx.Auth | None = None,
+    ) -> httpx.AsyncClient:
+        kwargs: dict[str, Any] = {"follow_redirects": True, "verify": verify_tls}
+        if timeout is None:
+            kwargs["timeout"] = httpx.Timeout(5.0, read=300.0)
+        else:
+            kwargs["timeout"] = timeout
+        if headers:
+            kwargs["headers"] = headers
+        if auth is not None:
+            kwargs["auth"] = auth
+        return httpx.AsyncClient(**kwargs)
+
+    return factory
+
+
+def _print_leaf_diagnostics(exc: BaseException, *, max_chain: int = 10) -> None:
+    """Print repr, args, OSError errno, httpx request URL, and __cause__ / __context__ chains."""
+    seen: set[int] = set()
+
+    def one_level(cur: BaseException, depth: int, *, allow_implicit_context: bool) -> None:
+        if depth >= max_chain or id(cur) in seen:
+            return
+        seen.add(id(cur))
+        ind = "   " + "  " * depth
+        fqcn = f"{type(cur).__module__}.{type(cur).__name__}"
+        print(f"{ind}▪ {fqcn}: {cur!r}")
+        if cur.args:
+            print(f"{ind}  args: {cur.args!r}")
+        if isinstance(cur, OSError):
+            print(f"{ind}  errno: {cur.errno!r}  winerror: {getattr(cur, 'winerror', None)!r}")
+            fn = getattr(cur, "filename", None)
+            if fn:
+                print(f"{ind}  filename: {fn!r}")
+        req = getattr(cur, "request", None)
+        if req is not None:
+            url = getattr(req, "url", None)
+            if url is not None:
+                print(f"{ind}  request URL: {url}")
+        for note in getattr(cur, "__notes__", None) or []:
+            print(f"{ind}  note: {note}")
+
+        if cur.__cause__ is not None:
+            print(f"{ind}  → __cause__:")
+            one_level(cur.__cause__, depth + 1, allow_implicit_context=False)
+        elif allow_implicit_context and cur.__context__ is not None and cur.__context__ is not cur:
+            print(f"{ind}  → __context__ (implicit chain):")
+            one_level(cur.__context__, depth + 1, allow_implicit_context=False)
+
+    one_level(exc, 0, allow_implicit_context=True)
+
+    for line in traceback.format_exception_only(type(exc), exc):
+        text = line.rstrip()
+        if text:
+            print(f"   format_exception_only: {text}")
+
+
+def _print_nested_errors(exc: BaseException) -> None:
+    """Surface JSON-RPC, HTTPX, and OS errors hidden inside ExceptionGroup (e.g. Python 3.10)."""
+    nested = getattr(exc, "exceptions", None)
+    if nested is not None:
+        msg = getattr(exc, "message", "") or str(exc)
+        print(f"   ExceptionGroup ({len(tuple(nested))} sub-exception(s)): {msg!r}")
+        for i, sub in enumerate(nested):
+            print(f"   ─── member [{i}] ───")
+            _print_nested_errors(sub)
+        return
+    if isinstance(exc, MCPError):
+        print(f"   MCP JSON-RPC code={exc.code} message={exc.message!r}")
+        if exc.error.data is not None:
+            print(f"   data: {exc.error.data!r}")
+        return
+    _print_leaf_diagnostics(exc)
 
 
 class InMemoryTokenStorage(TokenStorage):
@@ -206,14 +312,20 @@ class SimpleAuthClient:
 
             # Create OAuth authentication handler using the new interface
             # Use client_metadata_url to enable CIMD when the server supports it
+            oauth_base = oauth_server_base_url(self.server_url)
+            print(f"🔐 OAuth discovery base URL: {oauth_base}")
             oauth_auth = OAuthClientProvider(
-                server_url=self.server_url.replace("/mcp", ""),
+                server_url=oauth_base,
                 client_metadata=OAuthClientMetadata.model_validate(client_metadata_dict),
                 storage=InMemoryTokenStorage(),
                 redirect_handler=_default_redirect_handler,
                 callback_handler=callback_handler,
                 client_metadata_url=self.client_metadata_url,
             )
+
+            verify_tls = _tls_verify_enabled()
+            if not verify_tls:
+                print("⚠️  MCP_INSECURE_TLS: TLS certificate verification is disabled (development only).")
 
             # Create transport with auth handler based on transport type
             if self.transport_type == "sse":
@@ -222,19 +334,26 @@ class SimpleAuthClient:
                     url=self.server_url,
                     auth=oauth_auth,
                     timeout=60.0,
+                    httpx_client_factory=_sse_httpx_client_factory(verify_tls),
                 ) as (read_stream, write_stream):
                     await self._run_session(read_stream, write_stream)
             else:
                 print("📡 Opening StreamableHTTP transport connection with auth...")
-                async with httpx.AsyncClient(auth=oauth_auth, follow_redirects=True) as custom_client:
+                async with httpx.AsyncClient(
+                    auth=oauth_auth,
+                    follow_redirects=True,
+                    verify=verify_tls,
+                    timeout=httpx.Timeout(30.0, read=300.0),
+                ) as custom_client:
                     async with streamable_http_client(url=self.server_url, http_client=custom_client) as (
                         read_stream,
                         write_stream,
                     ):
                         await self._run_session(read_stream, write_stream)
 
-        except Exception as e:
+        except BaseException as e:
             print(f"❌ Failed to connect: {e}")
+            _print_nested_errors(e)
             import traceback
 
             traceback.print_exc()
@@ -352,16 +471,19 @@ class SimpleAuthClient:
 
 async def main():
     """Main entry point."""
-    # Default server URL - can be overridden with environment variable
-    # Most MCP streamable HTTP servers use /mcp as the endpoint
-    server_url = os.getenv("MCP_SERVER_PORT", 8000)
+    # Full URL for HTTPS tunnels (e.g. ngrok); else build from MCP_SERVER_PORT.
     transport_type = os.getenv("MCP_TRANSPORT_TYPE", "streamable-http")
     client_metadata_url = os.getenv("MCP_CLIENT_METADATA_URL")
-    server_url = (
-        f"http://localhost:{server_url}/mcp"
-        if transport_type == "streamable-http"
-        else f"http://localhost:{server_url}/sse"
-    )
+    explicit_url = os.getenv("MCP_SERVER_URL")
+    if explicit_url:
+        server_url = explicit_url
+    else:
+        port = os.getenv("MCP_SERVER_PORT", "8000")
+        server_url = (
+            f"http://localhost:{port}/mcp"
+            if transport_type == "streamable-http"
+            else f"http://localhost:{port}/sse"
+        )
 
     print("🚀 Simple MCP Auth Client")
     print(f"Connecting to: {server_url}")
